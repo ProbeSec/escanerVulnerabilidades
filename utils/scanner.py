@@ -1,10 +1,11 @@
 # Importaciones
-import requests, sqlite3
+import requests, socket, sqlite3
 from urllib.parse import urljoin, urlsplit, urlunsplit, urlencode
 from urllib3.util import parse_url
 from bs4 import BeautifulSoup
 from db.init_db import DB_PATH
-from utils.db import guardar_formulario, obtener_cabeceras_seguridad, guardar_ataque_detectado, obtener_errores_sql
+from utils.db import (guardar_formulario, obtener_cabeceras_seguridad, guardar_ataque_detectado, obtener_errores_sql,
+                      anotar_prueba)
 
 PUERTOS = {"http": 80, "https": 443}
 TIPOS_EDITABLES = ("text", "search", "email", "password", "textarea")
@@ -12,6 +13,48 @@ MAX_REDIRECCIONES = 10
 
 class OtroOrigen(Exception):
     pass
+
+# Recorre una excepción y todo lo que la originó
+def _causas(error):
+    pendientes, vistas = [error], set()
+    while pendientes:
+        actual = pendientes.pop()
+        if isinstance(actual, BaseException) and id(actual) not in vistas:
+            vistas.add(id(actual))
+            yield actual
+            pendientes += [*actual.args, getattr(actual, "reason", None), actual.__cause__, actual.__context__]
+
+# Traduce un error de requests a un mensaje en lenguaje claro
+def explicar_error(url, error):
+    peticion = getattr(error, "request", None)
+    url = getattr(peticion, "url", None) or url
+    destino = origen(url)
+    servidor = f"{destino[1]}:{destino[2]}" if destino else url
+
+    if isinstance(error, (requests.exceptions.MissingSchema, requests.exceptions.InvalidSchema,
+                          requests.exceptions.InvalidURL)):
+        return "La URL no es válida. Tiene que empezar por http:// o https://"
+    if isinstance(error, requests.exceptions.ProxyError):
+        return f"No se pudo conectar a través del proxy configurado para llegar a {servidor}."
+    if isinstance(error, requests.exceptions.SSLError):
+        return f"No se pudo establecer una conexión segura con {servidor}. ¿La web usa http en vez de https?"
+    if isinstance(error, requests.Timeout):
+        return f"{servidor} no ha respondido a tiempo."
+    if isinstance(error, requests.TooManyRedirects):
+        return f"{servidor} redirige en bucle."
+    for causa in _causas(error):
+        if isinstance(causa, ConnectionRefusedError):
+            return f"No hay nada escuchando en {servidor}. ¿Está arrancada la web o falta el puerto?"
+        if isinstance(causa, socket.gaierror) or type(causa).__name__ == "NameResolutionError":
+            return f"No se encuentra el servidor {destino[1] if destino else url}. ¿Está bien escrita la dirección?"
+    return f"No se pudo completar la petición a {servidor}."
+
+# Avisa de un error: el mensaje claro y, debajo, el detalle técnico
+def _informar(url, error, registrar, fallo):
+    mensaje = explicar_error(url, error)
+    registrar(f"{mensaje}\nDetalle técnico: {error}")
+    if fallo:
+        fallo(mensaje, str(error))
 
 # Método que escanea la URL y devuelve las cabeceras ausentes y presentes
 def escanear_cabeceras(url):
@@ -22,26 +65,34 @@ def escanear_cabeceras(url):
 
         cabeceras_referencia = obtener_cabeceras_seguridad()
 
+        # Los navegadores ignoran HSTS por http, así que ahí su ausencia no cuenta
+        https = urlsplit(respuesta.url).scheme == "https"
+        no_aplican = []
+
         for cabecera in cabeceras_referencia:
             if cabecera not in cabeceras:
-                ausentes.append(cabecera)
+                if cabecera == "Strict-Transport-Security" and not https:
+                    no_aplican.append(cabecera)
+                else:
+                    ausentes.append(cabecera)
 
         return {
             "URL": url,
             "Código de Estado": respuesta.status_code,
             "Cabeceras Presentes": [c for c in cabeceras_referencia if c in cabeceras],
             "Cabeceras Ausentes": ausentes,
-            
+            "Cabeceras No Aplicables": no_aplican,
         }
 
     except requests.RequestException as e:
         return {
             "URL": url,
-            "Error": str(e)
+            "Error": explicar_error(url, e),
+            "Detalle": str(e)
         }
      
 # Método que escanea la URL y devuelve los formularios encontrados
-def escanear_formularios(url, registrar=None, detener=None):
+def escanear_formularios(url, registrar=None, detener=None, fallo=None):
     """Devuelve una fila por campo encontrado, o None si no se pudo completar el escaneo."""
     registrar = registrar or print
     try:
@@ -71,8 +122,8 @@ def escanear_formularios(url, registrar=None, detener=None):
 
         for i, formulario in enumerate(formularios, start=1):
             metodo = formulario.get("method", "GET").upper()
-            accion_cruda = formulario.get("action", "")
-            accion = urljoin(respuesta.url, accion_cruda)
+            # La misma acción que calculará la simulación, para poder relacionar sus hallazgos
+            accion = leer_formulario(soup, formulario, respuesta.url)["accion"]
 
             registrar(f"Formulario {i}:")
             registrar(f"Método: {metodo}")
@@ -88,7 +139,7 @@ def escanear_formularios(url, registrar=None, detener=None):
 
                 filas.append({"formulario": i, "metodo": metodo, "accion": accion,
                               "campo": nombre, "tipo": tipo, "potencial": potencial})
-                registrar(f"Campo: {nombre} (tipo: {tipo}) {'Potencialmente vulnerable' if potencial else ''}")
+                registrar(f"Campo: {nombre} (tipo: {tipo}) {'Por probar' if potencial else ''}")
 
                 guardar_formulario(
                     url=url,
@@ -104,7 +155,7 @@ def escanear_formularios(url, registrar=None, detener=None):
         return filas
 
     except requests.RequestException as e:
-        registrar(f"Error al acceder a la URL: {e}")
+        _informar(url, e, registrar, fallo)
 
 # Origen (esquema, host y puerto) de una URL, interpretada igual que al enviarla
 def origen(url):
@@ -291,7 +342,7 @@ def es_html(respuesta):
 # Método que simula ataques usando los payloads sobre una URL concreta.
 # "confirmar" recibe el resumen de lo que se va a enviar; sin una respuesta afirmativa no se envía nada.
 def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=None,
-                    avanzar=None, hallazgo=None):
+                    avanzar=None, hallazgo=None, fallo=None):
     registrar = registrar or print
     detenido = detener.is_set if detener is not None else (lambda: False)
     registrar(f"\n[Simulación de ataques en {url}]\n")
@@ -304,7 +355,7 @@ def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=N
     conexion.close()
 
     if not escaneada:
-        registrar("No hay formularios vulnerables registrados para esta URL.")
+        registrar("No hay campos por probar registrados para esta URL. Escanea antes sus formularios.")
         return
 
     sesion = requests.Session()
@@ -314,7 +365,7 @@ def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=N
         registrar(f"[!] La página redirige a otro origen ({e}). No se envía ningún payload.")
         return
     except requests.RequestException as e:
-        registrar(f"Error al acceder a la URL: {e}")
+        _informar(url, e, registrar, fallo)
         return
 
     if detenido():
@@ -356,10 +407,13 @@ def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=N
         except OtroOrigen as e:
             registrar(f"[!] Redirección a otro origen omitida ({descripcion}): {e}")
         except Exception as e:
-            registrar(f"[X] Error al enviar a {formulario['accion']} ({descripcion}): {e}")
+            registrar(f"[X] Error al enviar a {formulario['accion']} ({descripcion}): "
+                      f"{explicar_error(formulario['accion'], e)}\nDetalle técnico: {e}")
         incompletas += 1
 
     hay_sqli = any(tipo_payload == "SQLi" for tipo_payload, _ in plan["payloads"])
+    tipos_pedidos = sorted({tipo_payload for tipo_payload, _ in plan["payloads"]})
+    sin_probar = set()  # (acción, campo, tipo) con algún envío fallido u omitido
 
     for formulario in plan["formularios"]:
         metodo, accion = formulario["metodo"], formulario["accion"]
@@ -367,6 +421,7 @@ def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=N
 
         # Referencia para SQLi: los errores que ya salen sin payload no prueban nada
         referencia = plan["pagina_original"]
+        sqli_no_concluyente = False
         if hay_sqli:
             if not siguiente_envio():
                 return
@@ -376,13 +431,26 @@ def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=N
                 payloads = [p for p in payloads if p[0] != "SQLi"]
             else:
                 referencia += respuesta.text.lower()
+                # Si ya falla sin payload, no se puede saber si un payload provoca otro fallo
+                sqli_no_concluyente = respuesta.status_code >= 400 or any(
+                    error in respuesta.text.lower() for error in errores_sql)
+                if sqli_no_concluyente:
+                    registrar(f"[!] {accion} ya da error sin ningún payload: sus campos quedan por probar.")
 
         for indice in formulario["editables"]:
             campo_nombre = formulario["datos"][indice][0]
+            empezados = set()
+            if sqli_no_concluyente:
+                sin_probar.add((accion, campo_nombre, "SQLi"))
 
             for tipo_payload, cadena in payloads:
                 if not siguiente_envio():
                     return
+
+                # Mientras se prueba, el resultado anterior deja de valer
+                if tipo_payload not in empezados:
+                    empezados.add(tipo_payload)
+                    anotar_prueba(url, accion, campo_nombre, tipo_payload, False)
 
                 # Se cambia un solo campo; el resto conserva su valor por defecto
                 datos = list(formulario["datos"])
@@ -390,6 +458,7 @@ def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=N
 
                 respuesta = enviar(formulario, datos, campo_nombre)
                 if respuesta is None:
+                    sin_probar.add((accion, campo_nombre, tipo_payload))
                     continue
 
                 contenido = respuesta.text.lower()
@@ -414,9 +483,20 @@ def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=N
                     registrar(f"- Método: {metodo}")
                     registrar(f"- Acción: {accion}\n")
                     guardar_ataque_detectado(url, metodo, accion, campo_nombre, tipo_payload, cadena, evidencia)
-                    campos_vulnerables.add(campo_nombre)
+                    campos_vulnerables.add((accion, campo_nombre))
                     if hallazgo:
                         hallazgo((metodo, accion, campo_nombre, tipo_payload, cadena, evidencia))
+                elif respuesta.status_code >= 400:
+                    # Rechazado o roto en el servidor: no se puede dar el campo por probado
+                    registrar(f"[!] {campo_nombre}: el servidor respondió {respuesta.status_code}; "
+                              "no cuenta como probado.")
+                    sin_probar.add((accion, campo_nombre, tipo_payload))
+                    incompletas += 1
+
+            enviados = {tipo_payload for tipo_payload, _ in payloads}
+            for tipo_payload in tipos_pedidos:
+                completa = tipo_payload in enviados and (accion, campo_nombre, tipo_payload) not in sin_probar
+                anotar_prueba(url, accion, campo_nombre, tipo_payload, completa)
 
     if incompletas:
         registrar(f"{incompletas} envío(s) sin completar: esos casos no se han comprobado.")

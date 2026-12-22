@@ -16,7 +16,9 @@ Una sola ventana redimensionable, con un menú lateral y un campo de URL común:
 
 - **Escaneo:** cabeceras, formularios o ambos, con los resultados en tablas coloreadas según el riesgo.
 - **Simulación:** hallazgos en una tabla a medida que aparecen y registro de lo que ocurre.
-- **Historial** y **Ataques:** resultados guardados; al seleccionar un ataque se muestra su detalle completo.
+- **Historial** y **Ataques:** resultados guardados. Las tablas muestran la ruta de cada acción, y al seleccionar una fila, la URL completa.
+- Los hallazgos se agrupan por campo y tipo, con el número de payloads distintos y una fila desplegable por cada uno, aunque se hayan detectado en varias simulaciones (la exportación conserva todas las detecciones). Las cifras de resumen cuentan campos vulnerables.
+- **Errores:** un aviso bajo la URL explica qué ha pasado, con el detalle técnico debajo.
 - **Exportar:** resultados de escaneos o ataques detectados, en JSON o CSV.
 
 Los escaneos se ejecutan en segundo plano, con barra de progreso y botón **Detener**. Al detener una simulación no se inician más envíos, y lo ya detectado queda guardado.
@@ -43,14 +45,28 @@ Las capturas están tomadas contra un servidor de pruebas local.
 
 ## Cómo funciona (resumen técnico)
 
-- **Cabeceras** (`escanear_cabeceras`): petición GET a la URL, compara las cabeceras presentes en la respuesta contra una lista de referencia almacenada en SQLite.
-- **Formularios** (`escanear_formularios`): parsea el HTML con BeautifulSoup, localiza todos los `<form>` y sus campos (`<input>`, `<textarea>`), y marca como "potencialmente vulnerables" los de tipo `text`, `search`, `email` o `password` (los que normalmente aceptan input libre del usuario).
+- **Cabeceras** (`escanear_cabeceras`): petición GET a la URL, compara las cabeceras presentes en la respuesta contra una lista de referencia almacenada en SQLite. `Strict-Transport-Security` solo cuenta como ausente si la página se sirve por `https`.
+- **Formularios** (`escanear_formularios`): parsea el HTML con BeautifulSoup, localiza todos los `<form>` y sus campos (`<input>`, `<textarea>`), y marca como "Por probar" los de tipo `text`, `search`, `email` o `password` (los que normalmente aceptan input libre del usuario). Después de simular, cada campo queda así:
+  - **Vulnerable:** una simulación encontró algo en él.
+  - **Sin hallazgos:** se le enviaron todos los payloads de XSS y de SQLi (en una o varias simulaciones), todos obtuvieron respuesta y no se encontró nada. No significa que sea seguro.
+  - **Por probar:** en cualquier otro caso: no se ha simulado, solo se probó un tipo, o algún envío falló, se omitió, se detuvo o recibió una respuesta 4xx o 5xx sin hallazgo, o el formulario ya da error de base de datos sin ningún payload.
 - **Simulación de ataques** (`simular_ataques`): requiere haber escaneado antes los formularios de la URL. Vuelve a cargar la página, muestra el host, el número de formularios y de peticiones, y no envía nada hasta que confirmas que tienes autorización (por defecto, "No").
   - Envía cada formulario completo (campos ocultos y valores por defecto incluidos) cambiando un solo campo de texto, búsqueda, email, contraseña o `textarea` cada vez.
   - **XSS:** se marca si el payload aparece reflejado literalmente en una respuesta HTML.
   - **SQLi:** antes de los payloads, cada formulario se envía una vez con sus valores por defecto (cuenta en el número de peticiones que confirmas). Se marca solo si la respuesta contiene un error de base de datos conocido que no estaba ni en la página original ni en ese envío. Si el envío de referencia falla, no se prueba SQLi en ese formulario. Los únicos payloads son `'` y `"`.
 - **Mismo origen:** los payloads solo se envían al esquema, host y puerto de la página analizada. Las acciones o redirecciones que salen de él se omiten con un aviso. La única excepción es al cargar la página: se acepta la redirección de `http` (puerto 80) a `https` (443) en el mismo host, y la URL final pasa a ser el origen.
 - **Bases ya creadas:** al arrancar, la aplicación actualiza los payloads y las cabeceras de referencia de `db/scanner.db` sin borrar los resultados guardados.
+
+## Nivel de riesgo
+
+| Nivel | Criterio |
+|---|---|
+| **Alto** | Una simulación confirmó al menos un hallazgo en la URL (XSS reflejado en HTML, o SQLi con error de base de datos). |
+| **Bajo** | Sin hallazgos confirmados, aunque falten cabeceras de seguridad. |
+
+"Bajo" no significa que la web sea segura, solo que no se ha confirmado nada. Al arrancar, la aplicación aplica este criterio también a los escaneos ya guardados; un reflejo SQLi sin error, guardado por versiones antiguas, no cuenta.
+
+Los errores de conexión se muestran en lenguaje claro, con el detalle técnico debajo.
 
 ## Limitaciones conocidas
 

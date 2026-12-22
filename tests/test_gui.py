@@ -6,7 +6,7 @@ import tkinter
 import unittest
 from unittest import mock
 
-from test_scanner import BaseTemporal, FORMULARIO, init_db, pagina, servidor
+from test_scanner import BaseTemporal, FORMULARIO, init_db, pagina, puerto_libre, servidor
 
 import main_gui
 
@@ -63,9 +63,62 @@ class Interfaz(BaseTemporal):
         self.app.escanear(True, True)
         self.esperar()
         self.assertEqual(len(self.filas(self.app.tabla_cabeceras)), 5)
-        self.assertIn("nombre", [f[3] for f in self.filas(self.app.tabla_formularios)])
+        estados = {f[3]: f[5] for f in self.filas(self.app.tabla_formularios)}
+        self.assertEqual(estados["nombre"], "Por probar")
+        self.assertEqual(estados["token"], "")
+        self.assertIn(("Strict-Transport-Security", "No aplica (http)"), self.filas(self.app.tabla_cabeceras))
+        self.assertEqual(self.app.cifra_riesgo.cget("text"), "Bajo")
         self.app.mostrar("Historial")
         self.assertEqual(len(self.app.tabla_historial.get_children()), 1)
+
+    def test_campos_sin_hallazgos_tras_simular(self):
+        self.local.rutas["/enviar"] = pagina("ok")
+        self.simular(True)
+        estados = {f[3]: f[5] for f in self.filas(self.app.tabla_formularios)}
+        self.assertEqual({estados[c] for c in ("nombre", "correo", "nota")}, {"Sin hallazgos"})
+        self.assertEqual(estados["bloqueado"], "Por probar")  # desactivado: nunca se envía
+        self.assertEqual(self.app.cifra_por_probar.cget("text"), "1")
+        self.assertEqual(self.app.cifra_riesgo.cget("text"), "Bajo")
+
+    def test_ataques_cuenta_payloads_distintos(self):
+        self.simular(True)
+        self.simular(True)  # la base guarda las repeticiones; la tabla no las cuenta
+        self.assertEqual(self.consultar("SELECT COUNT(*) FROM ataques_detectados"), [(12,)])
+        self.app.mostrar("Ataques")
+        tabla = self.app.tabla_ataques
+        self.assertEqual([f[1] for f in self.filas(tabla)], ["2 payloads"] * 3)
+        for grupo in tabla.get_children():
+            self.assertEqual(len(tabla.get_children(grupo)), 2)
+
+    def test_accion_corta_y_url_completa_al_seleccionar(self):
+        self.app.escanear(False, True)
+        self.esperar()
+        tabla = self.app.tabla_formularios
+        fila = tabla.get_children()[0]
+        self.assertEqual(tabla.item(fila, "values")[2], "/enviar")
+        tabla.selection_set(fila)
+        self.app.update()
+        self.assertIn(f"{self.local.url}/enviar", tabla.detalle.get("1.0", "end"))
+
+    def test_las_tablas_caben_sin_desplazamiento_horizontal(self):
+        self.simular(True)
+        self.app.geometry("1000x700")
+        self.app.deiconify()
+        for pagina, tabla in (("Escaneo", self.app.tabla_formularios), ("Simulación", self.app.tabla_hallazgos),
+                              ("Historial", self.app.tabla_historial), ("Ataques", self.app.tabla_ataques)):
+            with self.subTest(pagina=pagina):
+                self.app.mostrar(pagina)
+                self.app.update()
+                self.assertEqual(tabla.xview(), (0.0, 1.0))
+
+    def test_error_de_conexion_en_lenguaje_claro(self):
+        self.app.entrada_url.delete(0, "end")
+        self.app.entrada_url.insert(0, f"http://127.0.0.1:{puerto_libre()}/")
+        self.app.escanear(True, True)
+        self.esperar()
+        self.assertIn("No hay nada escuchando en 127.0.0.1:", self.app.aviso_mensaje.cget("text"))
+        self.assertIn("Detalle técnico:", self.app.aviso_detalle.cget("text"))
+        self.assertEqual(self.app.aviso.winfo_manager(), "grid")
 
     def test_sin_confirmar_no_envia(self):
         self.simular(False)
@@ -74,10 +127,18 @@ class Interfaz(BaseTemporal):
     def test_hallazgos_y_contador(self):
         self.simular(True)
         self.assertEqual(len(self.envios()), 19)
-        self.assertEqual(len(self.filas(self.app.tabla_hallazgos)), 6)
-        self.assertEqual(self.app.contador.cget("text"), "Ataques detectados: 6")
+        # seis payloads en tres campos: tres grupos desplegables, y las cifras cuentan campos
+        self.assertEqual([f[1] for f in self.filas(self.app.tabla_hallazgos)], ["2 payloads"] * 3)
+        for grupo in self.app.tabla_hallazgos.get_children():
+            self.assertEqual(len(self.app.tabla_hallazgos.get_children(grupo)), 2)
+        self.assertEqual(self.app.contador.cget("text"), "3")
+        self.assertEqual(self.app.cifra_sqli.cget("text"), "3")
+        # al confirmar hallazgos, los campos escaneados pasan a Vulnerable y el riesgo a Alto
+        estados = {f[3]: f[5] for f in self.filas(self.app.tabla_formularios)}
+        self.assertEqual({estados[c] for c in ("nombre", "correo", "nota")}, {"Vulnerable"})
+        self.assertEqual(self.app.cifra_riesgo.cget("text"), "Alto")
         self.app.mostrar("Ataques")
-        self.assertEqual(len(self.filas(self.app.tabla_ataques)), 6)
+        self.assertEqual(len(self.filas(self.app.tabla_ataques)), 3)
 
     def test_exportar_en_los_cuatro_formatos(self):
         carpeta = os.path.dirname(self.ruta_db)

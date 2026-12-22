@@ -1,7 +1,9 @@
 """Pruebas con servidores falsos en 127.0.0.1 y una base de datos temporal."""
 import contextlib
 import io
+import json
 import os
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -68,6 +70,13 @@ def servidor():
     return s
 
 
+def puerto_libre():
+    """Un puerto en el que no escucha nadie."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def pagina(texto):
     return lambda campos: (200, {}, texto)
 
@@ -91,7 +100,7 @@ class BaseTemporal(unittest.TestCase):
             return conexion.execute(sql).fetchall()
 
 
-class Simulacion(BaseTemporal):
+class ConServidores(BaseTemporal):
     def setUp(self):
         super().setUp()
         init_db.init_db()
@@ -117,6 +126,9 @@ class Simulacion(BaseTemporal):
 
     def ataques(self):
         return self.consultar("SELECT tipo_payload, campo_nombre, evidencia FROM ataques_detectados")
+
+
+class Simulacion(ConServidores):
 
     def test_formulario_completo_cambiando_un_solo_campo(self):
         originales = [("token", "abc"), ("nombre", "Ana"), ("correo", "ana@example.test"),
@@ -242,6 +254,141 @@ class Cabeceras(BaseTemporal):
         self.assertFalse(datos_db.guardar_resultado_escaneo({"URL": "u", "Error": "sin respuesta"}))
         self.assertEqual(self.consultar("SELECT * FROM resultados_escaneos"), [])
         self.assertTrue(datos_db.guardar_resultado_escaneo({"URL": "u", "Cabeceras Ausentes": []}))
+
+
+class CamposProbados(ConServidores):
+    """Cuándo un campo sin hallazgos deja de estar "Por probar"."""
+
+    def probados(self):
+        return {campo for _, _, campo in datos_db.campos_probados()}
+
+    def test_hacen_falta_los_dos_tipos(self):
+        self.montar()
+        self.simular("XSS")
+        self.assertEqual(self.probados(), set())
+        self.simular("SQLi")
+        self.assertEqual(self.probados(), {"nombre", "correo", "nota"})
+
+    def test_un_envio_fallido_u_omitido_deja_el_campo_por_probar(self):
+        casos = (("redirigido fuera", redirigir(self.ajeno.url + "/x")), ("rechazado", lambda c: (403, {}, "no")))
+        for nombre, fallo in casos:
+            with self.subTest(nombre):
+                self.montar()
+                self.simular()
+                self.assertEqual(self.probados(), {"nombre", "correo", "nota"})
+                # un solo payload falla: el resultado limpio anterior ya no vale para ese campo
+                self.montar(respuesta=lambda c: fallo(c) if dict(c)["correo"] == "'" else (200, {}, "ok"))
+                self.simular()
+                self.assertEqual(self.probados(), {"nombre", "nota"})
+
+    def test_un_formulario_que_falla_sin_payload_queda_por_probar(self):
+        for respuesta in (pagina("You have an error in your SQL syntax"), lambda c: (500, {}, "error")):
+            self.montar(respuesta=respuesta)
+            salida = self.simular()
+            self.assertIn("ya da error sin ningún payload", salida)
+            self.assertEqual(self.probados(), set())
+            self.assertEqual(self.ataques(), [])
+
+    def test_sin_referencia_sqli_no_se_dan_por_probados(self):
+        self.montar(respuesta=redirigir(self.ajeno.url + "/x"))
+        self.simular()
+        self.assertEqual(self.probados(), set())
+
+    def test_detener_a_medias(self):
+        parada = threading.Event()
+
+        def responder(campos):
+            if dict(campos)["correo"] != "ana@example.test":
+                parada.set()  # al llegar al segundo campo
+            return 200, {}, "ok"
+
+        self.montar(respuesta=responder)
+        with contextlib.redirect_stdout(io.StringIO()):
+            scanner.escanear_formularios(self.url)
+            scanner.simular_ataques(self.url, confirmar=lambda plan: True, detener=parada)
+        self.assertEqual(self.probados(), {"nombre"})
+
+
+class EstadoYRiesgo(BaseTemporal):
+    def setUp(self):
+        super().setUp()
+        init_db.init_db()
+
+    def escaneo(self, url):
+        datos_db.guardar_resultado_escaneo({"URL": url, "Cabeceras Ausentes": ["A", "B", "C", "D", "E"]})
+
+    def riesgos(self):
+        return dict(self.consultar("SELECT url, nivel_riesgo FROM resultados_escaneos"))
+
+    def test_solo_cabeceras_ausentes_es_bajo(self):
+        self.escaneo("u")
+        self.assertEqual(self.riesgos(), {"u": "Bajo"})
+
+    def test_un_hallazgo_confirmado_sube_a_alto(self):
+        self.escaneo("antes")
+        datos_db.guardar_ataque_detectado("antes", "GET", "a", "q", "XSS", "x", "Reflejo en respuesta")
+        datos_db.guardar_ataque_detectado("despues", "GET", "a", "q", "SQLi", "'", "Error SQL detectado")
+        self.escaneo("despues")
+        self.assertEqual(self.riesgos(), {"antes": "Alto", "despues": "Alto"})
+
+    def test_historial_guardado_se_recalcula(self):
+        with contextlib.closing(sqlite3.connect(self.ruta_db)) as conexion, conexion:
+            conexion.executemany("INSERT INTO resultados_escaneos (url, nivel_riesgo) VALUES (?, ?)",
+                                 [("cabeceras", "Alto"), ("medio", "Medio"), ("reflejo", "Bajo"), ("real", "Bajo")])
+            conexion.executemany("""INSERT INTO ataques_detectados (url, accion, campo_nombre, tipo_payload, evidencia)
+                                    VALUES (?, 'a', 'q', 'SQLi', ?)""",
+                                 [("reflejo", "Reflejo en respuesta"),
+                                  ("real", "Reflejo en respuesta, Error SQL detectado")])
+        init_db.init_db()
+        self.assertEqual(self.riesgos(), {"cabeceras": "Bajo", "medio": "Bajo", "reflejo": "Bajo", "real": "Alto"})
+        self.assertEqual(datos_db.campos_vulnerables(), {("real", "a", "q")})
+
+    def test_la_exportacion_distingue_por_probar_de_vulnerable(self):
+        for campo in ("q", "r"):
+            datos_db.guardar_formulario("u", "GET", "a", campo, "text", True)
+        datos_db.guardar_ataque_detectado("u", "GET", "a", "q", "XSS", "x", "Reflejo en respuesta")
+        carpeta = os.path.dirname(self.ruta_db)
+        with mock.patch.object(datos_db, "ruta_documentos_vulnerabilidades", lambda n: os.path.join(carpeta, n)):
+            with open(datos_db.exportar_a_json(), encoding="utf-8") as f:
+                estados = {c["campo_nombre"]: c["estado"] for c in json.load(f)["formularios"]}
+        self.assertEqual(estados, {"q": "Vulnerable", "r": "Por probar"})
+
+
+class Errores(BaseTemporal):
+    def setUp(self):
+        super().setUp()
+        init_db.init_db()
+
+    def test_puerto_sin_nada_escuchando(self):
+        puerto = puerto_libre()
+        url = f"http://127.0.0.1:{puerto}/"
+        esperado = f"No hay nada escuchando en 127.0.0.1:{puerto}. ¿Está arrancada la web o falta el puerto?"
+        resultado = scanner.escanear_cabeceras(url)
+        self.assertEqual(resultado["Error"], esperado)
+        self.assertTrue(resultado["Detalle"])
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            scanner.escanear_formularios(url)
+        self.assertIn(esperado + "\nDetalle técnico: ", salida.getvalue())
+
+    def test_otros_errores(self):
+        casos = (
+            (requests.ConnectionError(socket.gaierror()), "No se encuentra el servidor a.test"),
+            (requests.ReadTimeout(), "a.test:80 no ha respondido a tiempo"),
+            (requests.exceptions.SSLError(), "conexión segura con a.test:80"),
+            (requests.ConnectionError(ConnectionResetError()), "No se pudo completar la petición a a.test:80"),
+        )
+        for error, esperado in casos:
+            with self.subTest(esperado=esperado):
+                self.assertIn(esperado, scanner.explicar_error("http://a.test/", error))
+        self.assertIn("empezar por http://", scanner.explicar_error("a.test", requests.exceptions.MissingSchema()))
+
+    def test_hsts_solo_cuenta_por_https(self):
+        for esquema, ausente in (("http", False), ("https", True)):
+            respuesta = requests.Response()
+            respuesta.url, respuesta.status_code = f"{esquema}://a.test/", 200
+            with self.subTest(esquema=esquema), mock.patch.object(scanner.requests, "get", return_value=respuesta):
+                resultado = scanner.escanear_cabeceras("http://a.test/")  # cuenta la URL final
+                self.assertEqual("Strict-Transport-Security" in resultado["Cabeceras Ausentes"], ausente)
 
 
 class Origen(unittest.TestCase):
