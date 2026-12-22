@@ -1,4 +1,5 @@
 """Pruebas de la interfaz contra servidores falsos. Se omiten si no hay pantalla."""
+import gc
 import os
 import threading
 import time
@@ -26,6 +27,7 @@ class Interfaz(BaseTemporal):
             self.app = main_gui.Aplicacion()
         except tkinter.TclError as e:
             self.skipTest(f"sin pantalla: {e}")
+        self.addCleanup(gc.collect)
         self.addCleanup(self.app.destroy)
         self.app.withdraw()
         self.app.entrada_url.insert(0, self.local.url + "/")
