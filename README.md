@@ -64,7 +64,7 @@ La revisión sacó a la luz errores importantes de la primera versión: incluía
   - **XSS:** se marca si el payload aparece reflejado literalmente en una respuesta HTML.
   - **SQLi:** antes de los payloads, cada formulario se envía una vez con sus valores por defecto (cuenta en el número de peticiones que confirmas). Se marca solo si la respuesta contiene un error de base de datos conocido que no estaba ni en la página original ni en ese envío. Si el envío de referencia falla, no se prueba SQLi en ese formulario. Los únicos payloads son `'` y `"`.
 - **Mismo origen:** los payloads solo se envían al esquema, host y puerto de la página analizada. Las acciones o redirecciones que salen de él se omiten con un aviso. La única excepción es al cargar la página: se acepta la redirección de `http` (puerto 80) a `https` (443) en el mismo host, y la URL final pasa a ser el origen.
-- **Bases ya creadas:** al arrancar, la aplicación actualiza los payloads y las cabeceras de referencia de `db/scanner.db` sin borrar los resultados guardados.
+- **Bases ya creadas:** al arrancar, la aplicación actualiza los payloads, los patrones de error SQL y las cabeceras de referencia de `db/scanner.db` sin borrar los resultados guardados.
 
 ## Nivel de riesgo
 
@@ -82,6 +82,7 @@ Para que quede claro qué hace y qué no hace esta herramienta — no quiero ven
 - **Envíos con efectos:** los formularios se envían de verdad, así que pueden crear o modificar datos (registros, comentarios, mensajes). Usa un entorno de pruebas.
 - **XSS por reflejo simple:** si un payload aparece sin escapar en una respuesta HTML, se marca como posible vulnerabilidad; si la página lo escapa, no se marca. El falso positivo posible es que se refleje en un sitio donde no se ejecuta, como un comentario HTML o un `<textarea>`. No sustituye una validación manual ni un proxy de intercepción (Burp Suite).
 - **No prueba SQLi por tiempo ni booleano avanzado** — solo detección por patrón de error visible en la respuesta (error-based), no blind SQLi.
+- **Solo errores de SQL conocidos:** se reconocen algunos mensajes de MySQL, SQL Server, Oracle, SQLite y PostgreSQL, además de los genéricos de sintaxis. Si la web oculta el error, o el motor usa otro texto (o lo devuelve traducido), no se detecta. Lo de PostgreSQL solo se ha probado con mensajes simulados, no contra un servidor real.
 - **No gestiona JavaScript dinámico:** si los formularios se generan o se envían vía JS (SPA, fetch/AJAX), BeautifulSoup no los detecta porque no ejecuta JS.
 - **No gestiona autenticación:** no contempla login previo, por lo que no analiza páginas que requieran sesión iniciada. Solo conserva las cookies durante cada simulación; los tokens de un solo uso no se renuevan entre envíos.
 - **Historial que no se revisa:** los hallazgos guardados no se retiran si la web se corrige, y las cabeceras de una URL ya escaneada no se actualizan.

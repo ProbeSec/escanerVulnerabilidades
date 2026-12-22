@@ -25,6 +25,14 @@ def migrar_datos(cursor):
             SELECT 'SQLi', ?, ? WHERE NOT EXISTS (SELECT 1 FROM payloads WHERE tipo = 'SQLi' AND cadena = ?)
         """, (cadena, descripcion, cadena))
 
+    for patron, descripcion in (("unrecognized token", "SQLite: comilla sin cerrar"),
+                                ("unterminated quoted string", "PostgreSQL: string mal cerrado"),
+                                ("unterminated quoted identifier", "PostgreSQL: identificador mal cerrado")):
+        cursor.execute("""
+            INSERT INTO errores_sql (patron, descripcion)
+            SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM errores_sql WHERE patron = ?)
+        """, (patron, descripcion, patron))
+
     cursor.execute("DELETE FROM cabeceras_seguridad WHERE nombre_cabecera = 'X-XSS-Protection'")
     cursor.execute("""
         INSERT INTO cabeceras_seguridad (nombre_cabecera, valor_recomendado, descripcion)

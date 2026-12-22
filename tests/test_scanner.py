@@ -248,6 +248,55 @@ class Simulacion(ConServidores):
                 self.assertEqual(bool(self.ataques()), cuenta)
 
 
+def consulta_sqlite(consulta):
+    """Ruta que busca "nombre" en un SQLite real y muestra su error tal cual."""
+    def responder(campos):
+        with contextlib.closing(sqlite3.connect(":memory:")) as conexion:
+            conexion.execute("CREATE TABLE usuarios (nombre TEXT)")
+            try:
+                consulta(conexion, dict(campos)["nombre"])
+            except sqlite3.Error as e:
+                return 500, {}, str(e)
+        return 200, {}, "ok"
+
+    return responder
+
+
+class ErroresDeMotor(ConServidores):
+    def payloads_detectados(self):
+        return self.consultar("SELECT campo_nombre, payload FROM ataques_detectados")
+
+    def test_sqlite_vulnerable(self):
+        # La comilla que rompe la consulta depende de cuál rodee el valor. Concatenar es el fallo a detectar.
+        for comilla in ("'", '"'):
+            with self.subTest(comilla=comilla):
+                with contextlib.closing(sqlite3.connect(self.ruta_db)) as conexion, conexion:
+                    conexion.execute("DELETE FROM ataques_detectados")
+                self.montar(respuesta=consulta_sqlite(lambda conexion, valor: conexion.execute(
+                    f"SELECT * FROM usuarios WHERE nombre = {comilla}{valor}{comilla}")))
+                salida = self.simular("SQLi")
+                self.assertIn("Error detectado: unrecognized token", salida)
+                self.assertEqual(self.payloads_detectados(), [("nombre", comilla)])
+
+    def test_sqlite_con_consulta_parametrizada(self):
+        self.montar(respuesta=consulta_sqlite(lambda conexion, valor: conexion.execute(
+            "SELECT * FROM usuarios WHERE nombre = ?", (valor,))))
+        self.simular("SQLi")
+        self.assertEqual(self.ataques(), [])
+
+    def test_postgresql_mensajes_simulados(self):
+        # No hay un servidor PostgreSQL real: se copia la forma de sus mensajes
+        for comilla, tipo in (("'", "string"), ('"', "identifier")):
+            with self.subTest(comilla=comilla):
+                with contextlib.closing(sqlite3.connect(self.ruta_db)) as conexion, conexion:
+                    conexion.execute("DELETE FROM ataques_detectados")
+                error = f"ERROR:  unterminated quoted {tipo} at or near ..."
+                self.montar(respuesta=lambda campos: (500, {}, error)
+                            if dict(campos)["nombre"] == comilla else (200, {}, "ok"))
+                self.simular("SQLi")
+                self.assertEqual(self.payloads_detectados(), [("nombre", comilla)])
+
+
 class Cabeceras(BaseTemporal):
     def test_un_escaneo_con_error_no_se_guarda(self):
         init_db.init_db()
@@ -425,6 +474,18 @@ class Origen(unittest.TestCase):
 
 
 class Migracion(BaseTemporal):
+    def test_patrones_de_error_nuevos(self):
+        nuevos = ("unrecognized token", "unterminated quoted string", "unterminated quoted identifier")
+        init_db.init_db()
+        with contextlib.closing(sqlite3.connect(self.ruta_db)) as conexion, conexion:
+            conexion.execute("DELETE FROM errores_sql WHERE patron IN (?, ?, ?)", nuevos)
+        antes = datos_db.obtener_errores_sql()
+
+        init_db.init_db()
+        init_db.init_db()  # repetirla no duplica nada
+
+        self.assertCountEqual(datos_db.obtener_errores_sql(), [*antes, *nuevos])
+
     def test_base_antigua(self):
         init_db.init_db()
         with contextlib.closing(sqlite3.connect(self.ruta_db)) as conexion, conexion:
