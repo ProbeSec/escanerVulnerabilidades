@@ -77,6 +77,8 @@ Para que quede claro qué hace y qué no hace esta herramienta — no quiero ven
 - **No prueba SQLi por tiempo ni booleano avanzado** — solo detección por patrón de error visible en la respuesta (error-based), no blind SQLi.
 - **No gestiona JavaScript dinámico:** si los formularios se generan o se envían vía JS (SPA, fetch/AJAX), BeautifulSoup no los detecta porque no ejecuta JS.
 - **No gestiona autenticación:** no contempla login previo, por lo que no analiza páginas que requieran sesión iniciada. Solo conserva las cookies durante cada simulación; los tokens de un solo uso no se renuevan entre envíos.
+- **Historial que no se revisa:** los hallazgos guardados no se retiran si la web se corrige, y las cabeceras de una URL ya escaneada no se actualizan.
+- **CSV sin neutralizar:** los valores que empiecen por `=`, `+`, `-` o `@` se exportan tal cual, y una hoja de cálculo podría interpretarlos como fórmulas. Abre el CSV importando las columnas como texto.
 
 
 ## Tecnologías
