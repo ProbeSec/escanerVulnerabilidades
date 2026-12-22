@@ -260,15 +260,23 @@ def preparar_simulacion(url, tipo, sesion):
             continue
         formularios.append(formulario)
 
+    # Para SQLi cada formulario se envía además una vez sin modificar, como referencia
+    referencias = len(formularios) if any(t == "SQLi" for t, _ in payloads) else 0
+
     return {
         "host": urlsplit(url_final).netloc.rsplit("@", 1)[-1],
         "origen": origen_permitido,
         "formularios": formularios,
         "payloads": payloads,
-        "peticiones": sum(len(f["editables"]) for f in formularios) * len(payloads),
+        "peticiones": sum(len(f["editables"]) for f in formularios) * len(payloads) + referencias,
         "avisos": avisos,
         "pagina_original": pagina.text.lower(),
     }
+
+# El navegador solo ejecuta el reflejo como XSS si la respuesta se interpreta como HTML
+def es_html(respuesta):
+    tipo = respuesta.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    return tipo in ("text/html", "application/xhtml+xml")
 
 # Método que simula ataques usando los payloads sobre una URL concreta.
 # "confirmar" recibe el resumen de lo que se va a enviar; sin una respuesta afirmativa no se envía nada.
@@ -311,26 +319,42 @@ def simular_ataques(url, tipo="Ambos", confirmar=None):
     campos_vulnerables = set()
     incompletas = 0
 
+    def enviar(formulario, datos, descripcion):
+        nonlocal incompletas
+        try:
+            return enviar_formulario(sesion, formulario, datos, plan["origen"])
+        except OtroOrigen as e:
+            print(f"[!] Redirección a otro origen omitida ({descripcion}): {e}")
+        except Exception as e:
+            print(f"[X] Error al enviar a {formulario['accion']} ({descripcion}): {e}")
+        incompletas += 1
+
+    hay_sqli = any(tipo_payload == "SQLi" for tipo_payload, _ in plan["payloads"])
+
     for formulario in plan["formularios"]:
         metodo, accion = formulario["metodo"], formulario["accion"]
+        payloads = plan["payloads"]
+
+        # Referencia para SQLi: los errores que ya salen sin payload no prueban nada
+        referencia = plan["pagina_original"]
+        if hay_sqli:
+            respuesta = enviar(formulario, formulario["datos"], "valores por defecto")
+            if respuesta is None:
+                print(f"[!] Sin respuesta de referencia: no se prueba SQLi en {accion}")
+                payloads = [p for p in payloads if p[0] != "SQLi"]
+            else:
+                referencia += respuesta.text.lower()
 
         for indice in formulario["editables"]:
             campo_nombre = formulario["datos"][indice][0]
 
-            for tipo_payload, cadena in plan["payloads"]:
+            for tipo_payload, cadena in payloads:
                 # Se cambia un solo campo; el resto conserva su valor por defecto
                 datos = list(formulario["datos"])
                 datos[indice] = (campo_nombre, cadena)
 
-                try:
-                    respuesta = enviar_formulario(sesion, formulario, datos, plan["origen"])
-                except OtroOrigen as e:
-                    print(f"[!] Redirección a otro origen omitida ({campo_nombre}): {e}")
-                    incompletas += 1
-                    continue
-                except Exception as e:
-                    print(f"[X] Error al enviar payload a {accion}: {e}")
-                    incompletas += 1
+                respuesta = enviar(formulario, datos, campo_nombre)
+                if respuesta is None:
                     continue
 
                 contenido = respuesta.text.lower()
@@ -339,12 +363,12 @@ def simular_ataques(url, tipo="Ambos", confirmar=None):
                 if tipo_payload == "SQLi":
                     # El reflejo no prueba SQLi: hace falta un error que no estuviera ya en la página
                     for error in errores_sql:
-                        if error in contenido and error not in plan["pagina_original"]:
+                        if error in contenido and error not in referencia:
                             evidencia = "Error SQL detectado"
                             print(f"[!] ERROR SQL detectado en respuesta -> posible SQLi")
                             print(f"- Error detectado: {error}")
                             break
-                elif cadena.lower() in contenido:
+                elif es_html(respuesta) and cadena.lower() in contenido:
                     evidencia = "Reflejo en respuesta"
                     print("-" * 50)
                     print(f"[!] POSIBLE VULNERABILIDAD DETECTADA ({tipo_payload})")

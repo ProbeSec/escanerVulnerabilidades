@@ -34,8 +34,8 @@ El objetivo del proyecto es automatizar la fase de reconocimiento inicial en una
 - **Formularios** (`escanear_formularios`): parsea el HTML con BeautifulSoup, localiza todos los `<form>` y sus campos (`<input>`, `<textarea>`), y marca como "potencialmente vulnerables" los de tipo `text`, `search`, `email` o `password` (los que normalmente aceptan input libre del usuario).
 - **Simulación de ataques** (`simular_ataques`): requiere haber escaneado antes los formularios de la URL. Vuelve a cargar la página, muestra el host, el número de formularios y de peticiones, y no envía nada hasta que confirmas que tienes autorización (por defecto, "No").
   - Envía cada formulario completo (campos ocultos y valores por defecto incluidos) cambiando un solo campo de texto, búsqueda, email, contraseña o `textarea` cada vez.
-  - **XSS:** se marca si el payload aparece reflejado literalmente en la respuesta.
-  - **SQLi:** se marca solo si la respuesta contiene un error de base de datos conocido que no estaba en la página original. Los únicos payloads son `'` y `"`.
+  - **XSS:** se marca si el payload aparece reflejado literalmente en una respuesta HTML.
+  - **SQLi:** antes de los payloads, cada formulario se envía una vez con sus valores por defecto (cuenta en el número de peticiones que confirmas). Se marca solo si la respuesta contiene un error de base de datos conocido que no estaba ni en la página original ni en ese envío. Si el envío de referencia falla, no se prueba SQLi en ese formulario. Los únicos payloads son `'` y `"`.
 - **Mismo origen:** los payloads solo se envían al esquema, host y puerto de la página analizada. Las acciones o redirecciones que salen de él se omiten con un aviso. La única excepción es al cargar la página: se acepta la redirección de `http` (puerto 80) a `https` (443) en el mismo host, y la URL final pasa a ser el origen.
 - **Bases ya creadas:** al arrancar, la aplicación actualiza los payloads y las cabeceras de referencia de `db/scanner.db` sin borrar los resultados guardados.
 

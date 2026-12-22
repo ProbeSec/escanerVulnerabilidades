@@ -50,6 +50,7 @@ class Manejador(BaseHTTPRequestHandler):
         self.server.recibidas.append((self.command, ruta.path, campos))
 
         estado, cabeceras, texto = self.server.rutas[ruta.path](campos)
+        cabeceras = {"Content-Type": "text/html; charset=utf-8", **cabeceras}
         self.send_response(estado)
         for nombre, valor in cabeceras.items():
             self.send_header(nombre, valor)
@@ -126,7 +127,9 @@ class Simulacion(BaseTemporal):
                 self.montar(metodo=metodo)
                 self.simular("SQLi")
                 cambiados = []
-                for _, _, campos in self.envios():
+                referencia, *con_payload = self.envios()
+                self.assertEqual(referencia[2], originales)
+                for _, _, campos in con_payload:
                     self.assertEqual([n for n, _ in campos], [n for n, _ in originales])
                     distintos = [(n, v) for (n, v), (_, o) in zip(campos, originales) if v != o]
                     self.assertEqual(len(distintos), 1)
@@ -145,7 +148,7 @@ class Simulacion(BaseTemporal):
         self.simular(confirmar=lambda plan: planes.append(plan))
         self.assertEqual(planes[0]["host"], f"127.0.0.1:{self.local.server_port}")
         self.assertEqual(len(planes[0]["formularios"]), 1)
-        self.assertEqual(planes[0]["peticiones"], 3 * 6)
+        self.assertEqual(planes[0]["peticiones"], 3 * 6 + 1)
 
     def test_accion_en_otro_origen(self):
         for accion in (self.ajeno.url + "/x",
@@ -196,6 +199,49 @@ class Simulacion(BaseTemporal):
         self.montar(respuesta=respuesta)
         self.simular("SQLi")
         self.assertEqual(self.ataques(), [("SQLi", "nombre", "Error SQL detectado")])
+
+    def test_error_presente_sin_payload_no_cuenta(self):
+        # El error sale al enviar el formulario tal cual, pero no en la página que lo contiene
+        self.montar(respuesta=pagina("You have an error in your SQL syntax"))
+        self.simular("SQLi")
+        self.assertEqual(len(self.envios()), 7)
+        self.assertEqual(self.ataques(), [])
+
+    def test_sin_referencia_no_se_prueba_sqli(self):
+        originales = lambda campos: dict(campos)["nombre"] == "Ana" and dict(campos)["nota"] == "hola" \
+            and dict(campos)["correo"] == "ana@example.test"
+        self.montar(respuesta=lambda campos: redirigir(self.ajeno.url + "/x")(campos)
+                    if originales(campos) else (200, {}, "You have an error in your SQL syntax"))
+        salida = self.simular("SQLi")
+        self.assertIn("no se prueba SQLi", salida)
+        self.assertEqual(len(self.envios()), 1)
+        self.assertEqual(self.ajeno.recibidas, [])
+        self.assertEqual(self.ataques(), [])
+
+    def test_solo_xss_no_envia_referencia(self):
+        self.montar()
+        self.simular("XSS")
+        self.assertEqual(len(self.envios()), 3 * 4)
+
+    def test_xss_solo_si_la_respuesta_es_html(self):
+        casos = (("text/html", True), ("application/xhtml+xml", True), ("Text/HTML; charset=utf-8", True),
+                 ("text/plain", False), ("application/json", False), ("", False))
+        for tipo, cuenta in casos:
+            with self.subTest(tipo=tipo):
+                with contextlib.closing(sqlite3.connect(self.ruta_db)) as conexion, conexion:
+                    conexion.execute("DELETE FROM ataques_detectados")
+                self.montar(respuesta=lambda campos: (200, {"Content-Type": tipo},
+                                                      " ".join(v for _, v in campos)))
+                self.simular("XSS")
+                self.assertEqual(bool(self.ataques()), cuenta)
+
+
+class Cabeceras(BaseTemporal):
+    def test_un_escaneo_con_error_no_se_guarda(self):
+        init_db.init_db()
+        self.assertFalse(datos_db.guardar_resultado_escaneo({"URL": "u", "Error": "sin respuesta"}))
+        self.assertEqual(self.consultar("SELECT * FROM resultados_escaneos"), [])
+        self.assertTrue(datos_db.guardar_resultado_escaneo({"URL": "u", "Cabeceras Ausentes": []}))
 
 
 class Origen(unittest.TestCase):

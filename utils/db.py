@@ -25,6 +25,10 @@ def obtener_errores_sql():
 
 # Método que guarda los resultados de un escaneo de cabeceras en la base de datos
 def guardar_resultado_escaneo(resultado):
+    # Un escaneo fallido no dice nada del riesgo y, al guardarlo, impediría registrar uno posterior
+    if "Error" in resultado:
+        return False
+
     conexion = sqlite3.connect(DB_PATH)
     cursor = conexion.cursor()
 
