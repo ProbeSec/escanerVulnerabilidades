@@ -1,7 +1,45 @@
 # Importaciones
 import sqlite3, os, json, csv
 from datetime import datetime
-from db.init_db import DB_PATH
+from db.init_db import DB_PATH, HALLAZGO_CONFIRMADO, SQL_ACTUALIZAR_RIESGO
+
+# Campos (url, acción, nombre) en los que una simulación ha confirmado algo
+def campos_vulnerables():
+    conexion = sqlite3.connect(DB_PATH)
+    filas = conexion.execute(
+        f"SELECT url, accion, campo_nombre FROM ataques_detectados WHERE {HALLAZGO_CONFIRMADO}").fetchall()
+    conexion.close()
+    return set(filas)
+
+# Nivel de riesgo de una URL: Alto solo si una simulación confirmó algún hallazgo
+def nivel_riesgo(url):
+    return "Alto" if any(fila[0] == url for fila in campos_vulnerables()) else "Bajo"
+
+# Anota si un campo quedó probado por completo para un tipo de payload
+def anotar_prueba(url, accion, campo_nombre, tipo_payload, completa):
+    conexion = sqlite3.connect(DB_PATH)
+    sql = ("INSERT OR IGNORE INTO campos_probados VALUES (?, ?, ?, ?)" if completa else
+           "DELETE FROM campos_probados WHERE url = ? AND accion = ? AND campo_nombre = ? AND tipo_payload = ?")
+    conexion.execute(sql, (url, accion, campo_nombre, tipo_payload))
+    conexion.commit()
+    conexion.close()
+
+# Campos (url, acción, nombre) probados tanto con XSS como con SQLi
+def campos_probados():
+    conexion = sqlite3.connect(DB_PATH)
+    filas = conexion.execute("""SELECT url, accion, campo_nombre FROM campos_probados
+                                WHERE tipo_payload IN ('XSS', 'SQLi')
+                                GROUP BY url, accion, campo_nombre HAVING COUNT(*) = 2""").fetchall()
+    conexion.close()
+    return set(filas)
+
+# "Vulnerable" solo con un hallazgo; "Sin hallazgos" solo si se probó entero; si no, "Por probar"
+def estado_campo(clave, potencial, vulnerables, probados):
+    if clave in vulnerables:
+        return "Vulnerable"
+    if not potencial:
+        return ""
+    return "Sin hallazgos" if clave in probados else "Por probar"
 
 # Método que obtiene la lista de cabeceras de seguridad desde la base de datos
 def obtener_cabeceras_seguridad():
@@ -25,6 +63,10 @@ def obtener_errores_sql():
 
 # Método que guarda los resultados de un escaneo de cabeceras en la base de datos
 def guardar_resultado_escaneo(resultado):
+    # Un escaneo fallido no dice nada del riesgo y, al guardarlo, impediría registrar uno posterior
+    if "Error" in resultado:
+        return False
+
     conexion = sqlite3.connect(DB_PATH)
     cursor = conexion.cursor()
 
@@ -32,16 +74,8 @@ def guardar_resultado_escaneo(resultado):
     estado = resultado.get("Código de Estado", None)
     cabeceras_ausentes = resultado.get("Cabeceras Ausentes", [])
     vulnerabilidades = ", ".join(cabeceras_ausentes)
-    cantidad = len(cabeceras_ausentes)
-
-    if cantidad >= 3:
-        nivel = "Alto"
-    elif cantidad >= 1:
-        nivel = "Medio"
-    else:
-        nivel = "Bajo"
-
     fecha = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    nivel = nivel_riesgo(url)
 
     # Comprueba si ya existe un escaneo con esa URL y si ya fue escaneada no la almacena de nuevo
     cursor.execute("SELECT 1 FROM resultados_escaneos WHERE url = ?", (url,))
@@ -91,6 +125,7 @@ def guardar_ataque_detectado(url, metodo, accion, campo_nombre, tipo_payload, pa
         INSERT INTO ataques_detectados (url, metodo, accion, campo_nombre, tipo_payload, payload, evidencia, fecha)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     """, (url, metodo, accion, campo_nombre, tipo_payload, payload, evidencia, fecha))
+    cursor.execute(SQL_ACTUALIZAR_RIESGO + " WHERE url = ?", (url,))
 
     conexion.commit()
     conexion.close()
@@ -122,6 +157,7 @@ def exportar_a_json(nombre_archivo="export_resultados.json"):
     # Formularios
     cursor.execute("SELECT url, metodo, accion, campo_nombre, campo_tipo, potencialmente_vulnerable FROM formularios_detectados")
     formularios = cursor.fetchall()
+    vulnerables, probados = campos_vulnerables(), campos_probados()
     formularios_json = [
         {
             "url": fila[0],
@@ -129,7 +165,7 @@ def exportar_a_json(nombre_archivo="export_resultados.json"):
             "accion": fila[2],
             "campo_nombre": fila[3],
             "campo_tipo": fila[4],
-            "vulnerable": bool(fila[5])
+            "estado": estado_campo((fila[0], fila[2], fila[3]), fila[5], vulnerables, probados)
         }
         for fila in formularios
     ]
@@ -167,10 +203,12 @@ def exportar_a_csv(nombre_archivo="export_resultados.csv"):
 
         # Formularios
         writer.writerow(["[FORMULARIOS DETECTADOS]"])
-        writer.writerow(["URL", "Método", "Acción", "Campo", "Tipo", "Vulnerable"])
+        writer.writerow(["URL", "Método", "Acción", "Campo", "Tipo", "Estado"])
         cursor.execute("SELECT url, metodo, accion, campo_nombre, campo_tipo, potencialmente_vulnerable FROM formularios_detectados")
+        vulnerables, probados = campos_vulnerables(), campos_probados()
         for fila in cursor.fetchall():
-            writer.writerow(fila)
+            estado = estado_campo((fila[0], fila[2], fila[3]), fila[5], vulnerables, probados)
+            writer.writerow([*fila[:5], estado])
 
     conexion.close()
     return nombre_archivo

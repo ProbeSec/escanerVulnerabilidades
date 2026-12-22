@@ -4,6 +4,37 @@ import os
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scanner.db")
 
+# Un hallazgo está confirmado si es XSS o si es SQLi con error de base de datos.
+# (Las versiones antiguas guardaban como SQLi el simple reflejo del payload.)
+HALLAZGO_CONFIRMADO = "(tipo_payload != 'SQLi' OR evidencia LIKE '%Error SQL%')"
+
+# Riesgo Alto solo con hallazgos confirmados en una simulación; las cabeceras ausentes no lo suben
+SQL_ACTUALIZAR_RIESGO = f"""
+    UPDATE resultados_escaneos SET nivel_riesgo = CASE
+        WHEN url IN (SELECT url FROM ataques_detectados WHERE {HALLAZGO_CONFIRMADO}) THEN 'Alto'
+        ELSE 'Bajo' END
+"""
+
+# Actualiza los datos de referencia de bases ya creadas, sin tocar los resultados guardados
+def migrar_datos(cursor):
+    # Las únicas cadenas SQLi admitidas provocan un error de sintaxis sin alterar datos
+    cursor.execute("DELETE FROM payloads WHERE tipo = 'SQLi' AND cadena NOT IN (?, ?)", ("'", '"'))
+    for cadena, descripcion in (("'", "Comilla simple sin cerrar"), ('"', "Comilla doble sin cerrar")):
+        cursor.execute("""
+            INSERT INTO payloads (tipo, cadena, descripcion)
+            SELECT 'SQLi', ?, ? WHERE NOT EXISTS (SELECT 1 FROM payloads WHERE tipo = 'SQLi' AND cadena = ?)
+        """, (cadena, descripcion, cadena))
+
+    cursor.execute("DELETE FROM cabeceras_seguridad WHERE nombre_cabecera = 'X-XSS-Protection'")
+    cursor.execute("""
+        INSERT INTO cabeceras_seguridad (nombre_cabecera, valor_recomendado, descripcion)
+        SELECT 'X-Content-Type-Options', 'nosniff', 'Impide que el navegador adivine el tipo de contenido.'
+        WHERE NOT EXISTS (SELECT 1 FROM cabeceras_seguridad WHERE nombre_cabecera = 'X-Content-Type-Options')
+    """)
+
+    # El historial guardado se recalcula con el criterio actual
+    cursor.execute(SQL_ACTUALIZAR_RIESGO)
+
 # Método que inicializa la base de datos y crea las tablas necesarias
 def init_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -63,6 +94,15 @@ def init_db():
         );
 
                          
+        -- Campos en los que una simulación envió todos los payloads de un tipo y obtuvo respuesta
+        CREATE TABLE IF NOT EXISTS campos_probados (
+            url TEXT NOT NULL,
+            accion TEXT NOT NULL,
+            campo_nombre TEXT NOT NULL,
+            tipo_payload TEXT NOT NULL,
+            PRIMARY KEY (url, accion, campo_nombre, tipo_payload)
+        );
+
         CREATE TABLE IF NOT EXISTS errores_sql (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             patron TEXT NOT NULL,
@@ -78,7 +118,7 @@ def init_db():
             VALUES (?, ?, ?)
         """, [
             ("X-Frame-Options", "DENY", "Evita que la página se cargue dentro de un iframe."),
-            ("X-XSS-Protection", "1; mode=block", "Activa protección contra ataques XSS."),
+            ("X-Content-Type-Options", "nosniff", "Impide que el navegador adivine el tipo de contenido."),
             ("Strict-Transport-Security", "max-age=63072000; includeSubDomains", "Fuerza el uso de HTTPS."),
             ("Content-Security-Policy", "default-src 'self'", "Define políticas de carga de recursos."),
             ("Referrer-Policy", "no-referrer", "Controla la información enviada en el encabezado Referer.")
@@ -93,10 +133,8 @@ def init_db():
                 ("XSS", "\"><svg/onload=alert(1)>", "XSS SVG con onload"),
                 ("XSS", "<img src=x onerror=alert(1)>", "XSS por imagen maliciosa"),
                 ("XSS", "<body onload=alert('XSS')>", "XSS usando body onload"),
-                ("SQLi", "' OR '1'='1", "Bypass autenticación básica"),
-                ("SQLi", "' OR 1=1--", "Consulta booleana verdadera"),
-                ("SQLi", "'; DROP TABLE users;--", "Intento de eliminación de tabla"),
-                ("SQLi", "\" OR \"\" = \"", "Variación con comillas dobles")
+                ("SQLi", "'", "Comilla simple sin cerrar"),
+                ("SQLi", '"', "Comilla doble sin cerrar")
             ]
         )
 
@@ -117,6 +155,8 @@ def init_db():
         ])
 
 
+
+    migrar_datos(cursor)
 
     # Hace commit para guardar los cambios y cierra la conexión
     conn.commit()
