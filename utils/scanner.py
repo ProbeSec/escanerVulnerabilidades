@@ -41,9 +41,14 @@ def escanear_cabeceras(url):
         }
      
 # Método que escanea la URL y devuelve los formularios encontrados
-def escanear_formularios(url):
+def escanear_formularios(url, registrar=None, detener=None):
+    """Devuelve una fila por campo encontrado, o None si no se pudo completar el escaneo."""
+    registrar = registrar or print
     try:
         respuesta = requests.get(url, timeout=5)
+        if detener is not None and detener.is_set():
+            registrar("Escaneo detenido.")
+            return None
         soup = BeautifulSoup(respuesta.text, "lxml")
         formularios = soup.find_all("form")
 
@@ -58,19 +63,20 @@ def escanear_formularios(url):
                 campo_tipo="-",
                 potencial=False
             )
-            print("No se encontraron formularios en la página.")
-            return
+            registrar("No se encontraron formularios en la página.")
+            return []
 
-        print(f"Se encontraron {len(formularios)} formulario(s) en {url}:\n")
+        filas = []
+        registrar(f"Se encontraron {len(formularios)} formulario(s) en {url}:\n")
 
         for i, formulario in enumerate(formularios, start=1):
             metodo = formulario.get("method", "GET").upper()
             accion_cruda = formulario.get("action", "")
             accion = urljoin(respuesta.url, accion_cruda)
 
-            print(f"Formulario {i}:")
-            print(f"Método: {metodo}")
-            print(f"Acción: {accion}")
+            registrar(f"Formulario {i}:")
+            registrar(f"Método: {metodo}")
+            registrar(f"Acción: {accion}")
 
             inputs = formulario.find_all(["input", "textarea"])
 
@@ -80,7 +86,9 @@ def escanear_formularios(url):
                 nombre = input_tag.get("name", "")
                 potencial = tipo in ["text", "search", "email", "password"]
 
-                print(f"Campo: {nombre} (tipo: {tipo}) {'Potencialmente vulnerable' if potencial else ''}")
+                filas.append({"formulario": i, "metodo": metodo, "accion": accion,
+                              "campo": nombre, "tipo": tipo, "potencial": potencial})
+                registrar(f"Campo: {nombre} (tipo: {tipo}) {'Potencialmente vulnerable' if potencial else ''}")
 
                 guardar_formulario(
                     url=url,
@@ -91,10 +99,12 @@ def escanear_formularios(url):
                     potencial=potencial
                 )
 
-            print("-" * 40)
+            registrar("-" * 40)
+
+        return filas
 
     except requests.RequestException as e:
-        print(f"Error al acceder a la URL: {e}")
+        registrar(f"Error al acceder a la URL: {e}")
 
 # Origen (esquema, host y puerto) de una URL, interpretada igual que al enviarla
 def origen(url):
@@ -280,8 +290,11 @@ def es_html(respuesta):
 
 # Método que simula ataques usando los payloads sobre una URL concreta.
 # "confirmar" recibe el resumen de lo que se va a enviar; sin una respuesta afirmativa no se envía nada.
-def simular_ataques(url, tipo="Ambos", confirmar=None):
-    print(f"\n[Simulación de ataques en {url}]\n")
+def simular_ataques(url, tipo="Ambos", confirmar=None, registrar=None, detener=None,
+                    avanzar=None, hallazgo=None):
+    registrar = registrar or print
+    detenido = detener.is_set if detener is not None else (lambda: False)
+    registrar(f"\n[Simulación de ataques en {url}]\n")
 
     # Solo se atacan URLs cuyos formularios ya se han escaneado
     conexion = sqlite3.connect(DB_PATH)
@@ -291,42 +304,59 @@ def simular_ataques(url, tipo="Ambos", confirmar=None):
     conexion.close()
 
     if not escaneada:
-        print("No hay formularios vulnerables registrados para esta URL.")
+        registrar("No hay formularios vulnerables registrados para esta URL.")
         return
 
     sesion = requests.Session()
     try:
         plan = preparar_simulacion(url, tipo, sesion)
     except OtroOrigen as e:
-        print(f"[!] La página redirige a otro origen ({e}). No se envía ningún payload.")
+        registrar(f"[!] La página redirige a otro origen ({e}). No se envía ningún payload.")
         return
     except requests.RequestException as e:
-        print(f"Error al acceder a la URL: {e}")
+        registrar(f"Error al acceder a la URL: {e}")
+        return
+
+    if detenido():
+        registrar("Simulación detenida: no se ha enviado ningún payload.")
         return
 
     for aviso in plan["avisos"]:
-        print(f"[!] {aviso}")
+        registrar(f"[!] {aviso}")
 
     if not plan["peticiones"]:
-        print("No hay nada que enviar.")
+        registrar("No hay nada que enviar.")
         return
 
     if confirmar is None or not confirmar(plan):
-        print("Simulación cancelada: no se ha enviado ningún payload.")
+        registrar("Simulación cancelada: no se ha enviado ningún payload.")
         return
 
     errores_sql = obtener_errores_sql()
     campos_vulnerables = set()
     incompletas = 0
+    enviadas = 0
+
+    # Cuenta cada petición antes de mandarla; False si se ha pedido detener
+    def siguiente_envio():
+        nonlocal enviadas
+        if detenido():
+            registrar(f"Simulación detenida tras {enviadas} de {plan['peticiones']} envíos. "
+                      "Lo detectado hasta ahora queda guardado.")
+            return False
+        enviadas += 1
+        if avanzar:
+            avanzar(enviadas, plan["peticiones"])
+        return True
 
     def enviar(formulario, datos, descripcion):
         nonlocal incompletas
         try:
             return enviar_formulario(sesion, formulario, datos, plan["origen"])
         except OtroOrigen as e:
-            print(f"[!] Redirección a otro origen omitida ({descripcion}): {e}")
+            registrar(f"[!] Redirección a otro origen omitida ({descripcion}): {e}")
         except Exception as e:
-            print(f"[X] Error al enviar a {formulario['accion']} ({descripcion}): {e}")
+            registrar(f"[X] Error al enviar a {formulario['accion']} ({descripcion}): {e}")
         incompletas += 1
 
     hay_sqli = any(tipo_payload == "SQLi" for tipo_payload, _ in plan["payloads"])
@@ -338,9 +368,11 @@ def simular_ataques(url, tipo="Ambos", confirmar=None):
         # Referencia para SQLi: los errores que ya salen sin payload no prueban nada
         referencia = plan["pagina_original"]
         if hay_sqli:
+            if not siguiente_envio():
+                return
             respuesta = enviar(formulario, formulario["datos"], "valores por defecto")
             if respuesta is None:
-                print(f"[!] Sin respuesta de referencia: no se prueba SQLi en {accion}")
+                registrar(f"[!] Sin respuesta de referencia: no se prueba SQLi en {accion}")
                 payloads = [p for p in payloads if p[0] != "SQLi"]
             else:
                 referencia += respuesta.text.lower()
@@ -349,6 +381,9 @@ def simular_ataques(url, tipo="Ambos", confirmar=None):
             campo_nombre = formulario["datos"][indice][0]
 
             for tipo_payload, cadena in payloads:
+                if not siguiente_envio():
+                    return
+
                 # Se cambia un solo campo; el resto conserva su valor por defecto
                 datos = list(formulario["datos"])
                 datos[indice] = (campo_nombre, cadena)
@@ -365,26 +400,28 @@ def simular_ataques(url, tipo="Ambos", confirmar=None):
                     for error in errores_sql:
                         if error in contenido and error not in referencia:
                             evidencia = "Error SQL detectado"
-                            print(f"[!] ERROR SQL detectado en respuesta -> posible SQLi")
-                            print(f"- Error detectado: {error}")
+                            registrar(f"[!] ERROR SQL detectado en respuesta -> posible SQLi")
+                            registrar(f"- Error detectado: {error}")
                             break
                 elif es_html(respuesta) and cadena.lower() in contenido:
                     evidencia = "Reflejo en respuesta"
-                    print("-" * 50)
-                    print(f"[!] POSIBLE VULNERABILIDAD DETECTADA ({tipo_payload})")
+                    registrar("-" * 50)
+                    registrar(f"[!] POSIBLE VULNERABILIDAD DETECTADA ({tipo_payload})")
 
                 if evidencia:
-                    print(f"- Campo afectado: {campo_nombre}")
-                    print(f"- Payload usado: {cadena}")
-                    print(f"- Método: {metodo}")
-                    print(f"- Acción: {accion}\n")
+                    registrar(f"- Campo afectado: {campo_nombre}")
+                    registrar(f"- Payload usado: {cadena}")
+                    registrar(f"- Método: {metodo}")
+                    registrar(f"- Acción: {accion}\n")
                     guardar_ataque_detectado(url, metodo, accion, campo_nombre, tipo_payload, cadena, evidencia)
                     campos_vulnerables.add(campo_nombre)
+                    if hallazgo:
+                        hallazgo((metodo, accion, campo_nombre, tipo_payload, cadena, evidencia))
 
     if incompletas:
-        print(f"{incompletas} envío(s) sin completar: esos casos no se han comprobado.")
+        registrar(f"{incompletas} envío(s) sin completar: esos casos no se han comprobado.")
 
     if not campos_vulnerables:
-        print("Simulación completada: no se detectaron vulnerabilidades con los payloads probados.")
+        registrar("Simulación completada: no se detectaron vulnerabilidades con los payloads probados.")
     else:
-        print(f"Simulación completada: {len(campos_vulnerables)} campo(s) vulnerable(s) detectado(s). Revisa 'Ver Ataques Detectados' para más detalles.")
+        registrar(f"Simulación completada: {len(campos_vulnerables)} campo(s) vulnerable(s) detectado(s). Revisa 'Ataques' para más detalles.")

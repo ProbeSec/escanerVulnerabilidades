@@ -10,6 +10,17 @@ El objetivo del proyecto es automatizar la fase de reconocimiento inicial en una
 
 ![Ventana principal](screenshots/ventana_principal.png)
 
+## Interfaz
+
+Una sola ventana redimensionable, con un menú lateral y un campo de URL común:
+
+- **Escaneo:** cabeceras, formularios o ambos, con los resultados en tablas coloreadas según el riesgo.
+- **Simulación:** hallazgos en una tabla a medida que aparecen y registro de lo que ocurre.
+- **Historial** y **Ataques:** resultados guardados; al seleccionar un ataque se muestra su detalle completo.
+- **Exportar:** resultados de escaneos o ataques detectados, en JSON o CSV.
+
+Los escaneos se ejecutan en segundo plano, con barra de progreso y botón **Detener**. Al detener una simulación no se inician más envíos, y lo ya detectado queda guardado.
+
 
 
 ## Funcionalidades
@@ -25,6 +36,8 @@ El objetivo del proyecto es automatizar la fase de reconocimiento inicial en una
 
 ![Escaneo de cabeceras](screenshots/escaneo_cabeceras.png)
 ![Enumeración de formularios](screenshots/escaneo_formularios.png) ![Simulación de ataque](screenshots/simulacion_ataque.png)
+
+Las capturas están tomadas contra un servidor de pruebas local.
 
 ---
 
@@ -64,14 +77,15 @@ Para que quede claro qué hace y qué no hace esta herramienta — no quiero ven
 
 ```
 escanerVulnerabilidades/
-├── main_gui.py              # Interfaz gráfica principal (ttkbootstrap)
+├── main_gui.py              # Interfaz gráfica: ventana, tablas y tareas en segundo plano
 ├── db/
 │   └── init_db.py           # Creación de tablas y carga inicial de payloads/cabeceras de referencia
 ├── utils/
 │   ├── scanner.py           # Lógica de escaneo: cabeceras, formularios, simulación de ataques
 │   └── db.py                # Acceso a datos: guardado, consulta y exportación (JSON/CSV)
 ├── tests/
-│   └── test_scanner.py      # Pruebas con servidores locales falsos
+│   ├── test_scanner.py      # Pruebas del escáner con servidores locales falsos
+│   └── test_gui.py          # Pruebas de la interfaz (se omiten si no hay pantalla)
 ├── requirements.txt
 └── README.md
 ```
