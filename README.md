@@ -16,10 +16,10 @@ El objetivo del proyecto es automatizar la fase de reconocimiento inicial en una
 
 | Función | Qué hace | Categoría OWASP relacionada |
 |---|---|---|
-| Escaneo de cabeceras HTTP | Detecta ausencia de cabeceras de seguridad (`Content-Security-Policy`, `X-Frame-Options`, `Strict-Transport-Security`, etc.) | A05:2021 – Security Misconfiguration |
+| Escaneo de cabeceras HTTP | Detecta ausencia de cabeceras de seguridad (`Content-Security-Policy`, `X-Frame-Options`, `X-Content-Type-Options`, `Strict-Transport-Security`, `Referrer-Policy`) | A05:2021 – Security Misconfiguration |
 | Enumeración de formularios | Localiza formularios HTML y clasifica campos por riesgo (`text`, `email`, `password`…) | Reconocimiento / Mapeo de superficie de ataque |
-| Simulación de XSS | Envía payloads reflejados y comprueba si vuelven sin sanitizar en la respuesta | A03:2021 – Injection (XSS) |
-| Simulación de SQLi | Envía payloads de inyección SQL y busca patrones de error de BD en la respuesta | A03:2021 – Injection (SQLi) |
+| Simulación de XSS | Envía payloads XSS y comprueba si vuelven sin sanitizar en la respuesta | A03:2021 – Injection (XSS) |
+| Simulación de SQLi | Envía una comilla simple o doble y exige un error de base de datos en la respuesta | A03:2021 – Injection (SQLi) |
 | Registro de evidencia | Guarda método, acción, campo, payload y evidencia de cada hallazgo en SQLite | Trazabilidad para informe |
 | Historial y exportación | Consulta resultados anteriores por URL; exporta a JSON/CSV | Reporting |
 
@@ -32,18 +32,22 @@ El objetivo del proyecto es automatizar la fase de reconocimiento inicial en una
 
 - **Cabeceras** (`escanear_cabeceras`): petición GET a la URL, compara las cabeceras presentes en la respuesta contra una lista de referencia almacenada en SQLite.
 - **Formularios** (`escanear_formularios`): parsea el HTML con BeautifulSoup, localiza todos los `<form>` y sus campos (`<input>`, `<textarea>`), y marca como "potencialmente vulnerables" los de tipo `text`, `search`, `email` o `password` (los que normalmente aceptan input libre del usuario).
-- **Simulación de ataques** (`simular_ataques`): para cada formulario marcado como potencialmente vulnerable, envía cada payload de la base de datos (XSS o SQLi, según se elija) y comprueba dos señales:
-  - si el payload aparece reflejado literalmente en la respuesta (indicio de XSS sin sanitizar)
-  - si la respuesta contiene patrones de error de bases de datos conocidos (indicio de SQLi)
+- **Simulación de ataques** (`simular_ataques`): requiere haber escaneado antes los formularios de la URL. Vuelve a cargar la página, muestra el host, el número de formularios y de peticiones, y no envía nada hasta que confirmas que tienes autorización (por defecto, "No").
+  - Envía cada formulario completo (campos ocultos y valores por defecto incluidos) cambiando un solo campo de texto, búsqueda, email, contraseña o `textarea` cada vez.
+  - **XSS:** se marca si el payload aparece reflejado literalmente en la respuesta.
+  - **SQLi:** se marca solo si la respuesta contiene un error de base de datos conocido que no estaba en la página original. Los únicos payloads son `'` y `"`.
+- **Mismo origen:** los payloads solo se envían al esquema, host y puerto de la página analizada. Las acciones o redirecciones que salen de él se omiten con un aviso. La única excepción es al cargar la página: se acepta la redirección de `http` (puerto 80) a `https` (443) en el mismo host, y la URL final pasa a ser el origen.
+- **Bases ya creadas:** al arrancar, la aplicación actualiza los payloads y las cabeceras de referencia de `db/scanner.db` sin borrar los resultados guardados.
 
 ## Limitaciones conocidas
 
 Para que quede claro qué hace y qué no hace esta herramienta — no quiero venderla como algo que no es:
 
-- **Detección por reflejo simple:** si un payload aparece en el HTML de respuesta, se marca como posible vulnerabilidad. Esto genera falsos positivos en páginas que hacen echo del input sin que exista una vulnerabilidad real (p. ej. si el campo se sanitiza pero se muestra igualmente de forma segura). No sustituye una validación manual ni un proxy de intercepción (Burp Suite).
+- **Envíos con efectos:** los formularios se envían de verdad, así que pueden crear o modificar datos (registros, comentarios, mensajes). Usa un entorno de pruebas.
+- **XSS por reflejo simple:** si un payload aparece en el HTML de respuesta, se marca como posible vulnerabilidad. Esto genera falsos positivos en páginas que hacen echo del input sin que exista una vulnerabilidad real (p. ej. si el campo se sanitiza pero se muestra igualmente de forma segura). No sustituye una validación manual ni un proxy de intercepción (Burp Suite).
 - **No prueba SQLi por tiempo ni booleano avanzado** — solo detección por patrón de error visible en la respuesta (error-based), no blind SQLi.
 - **No gestiona JavaScript dinámico:** si los formularios se generan o se envían vía JS (SPA, fetch/AJAX), BeautifulSoup no los detecta porque no ejecuta JS.
-- **No mantiene sesión/autenticación:** no contempla login previo, por lo que no analiza páginas que requieran sesión iniciada.
+- **No gestiona autenticación:** no contempla login previo, por lo que no analiza páginas que requieran sesión iniciada. Solo conserva las cookies durante cada simulación; los tokens de un solo uso no se renuevan entre envíos.
 
 
 ## Tecnologías
@@ -66,6 +70,8 @@ escanerVulnerabilidades/
 ├── utils/
 │   ├── scanner.py           # Lógica de escaneo: cabeceras, formularios, simulación de ataques
 │   └── db.py                # Acceso a datos: guardado, consulta y exportación (JSON/CSV)
+├── tests/
+│   └── test_scanner.py      # Pruebas con servidores locales falsos
 ├── requirements.txt
 └── README.md
 ```
@@ -74,10 +80,16 @@ escanerVulnerabilidades/
 ## Instalación y uso
 
 ```bash
-git clone https://github.com/Shiro1591/escanerVulnerabilidades.git
+git clone https://github.com/ProbeSec/escanerVulnerabilidades.git
 cd escanerVulnerabilidades
 pip install -r requirements.txt
 python main_gui.py
+```
+
+Las pruebas usan servidores en `127.0.0.1` y una base de datos temporal:
+
+```bash
+python -m unittest discover -s tests -v
 ```
 
 La base de datos (`db/scanner.db`) se crea automáticamente la primera vez que se ejecuta, con los payloads y cabeceras de referencia precargados.

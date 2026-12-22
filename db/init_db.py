@@ -4,6 +4,23 @@ import os
 
 DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scanner.db")
 
+# Actualiza los datos de referencia de bases ya creadas, sin tocar los resultados guardados
+def migrar_datos(cursor):
+    # Las únicas cadenas SQLi admitidas provocan un error de sintaxis sin alterar datos
+    cursor.execute("DELETE FROM payloads WHERE tipo = 'SQLi' AND cadena NOT IN (?, ?)", ("'", '"'))
+    for cadena, descripcion in (("'", "Comilla simple sin cerrar"), ('"', "Comilla doble sin cerrar")):
+        cursor.execute("""
+            INSERT INTO payloads (tipo, cadena, descripcion)
+            SELECT 'SQLi', ?, ? WHERE NOT EXISTS (SELECT 1 FROM payloads WHERE tipo = 'SQLi' AND cadena = ?)
+        """, (cadena, descripcion, cadena))
+
+    cursor.execute("DELETE FROM cabeceras_seguridad WHERE nombre_cabecera = 'X-XSS-Protection'")
+    cursor.execute("""
+        INSERT INTO cabeceras_seguridad (nombre_cabecera, valor_recomendado, descripcion)
+        SELECT 'X-Content-Type-Options', 'nosniff', 'Impide que el navegador adivine el tipo de contenido.'
+        WHERE NOT EXISTS (SELECT 1 FROM cabeceras_seguridad WHERE nombre_cabecera = 'X-Content-Type-Options')
+    """)
+
 # Método que inicializa la base de datos y crea las tablas necesarias
 def init_db():
     os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -78,7 +95,7 @@ def init_db():
             VALUES (?, ?, ?)
         """, [
             ("X-Frame-Options", "DENY", "Evita que la página se cargue dentro de un iframe."),
-            ("X-XSS-Protection", "1; mode=block", "Activa protección contra ataques XSS."),
+            ("X-Content-Type-Options", "nosniff", "Impide que el navegador adivine el tipo de contenido."),
             ("Strict-Transport-Security", "max-age=63072000; includeSubDomains", "Fuerza el uso de HTTPS."),
             ("Content-Security-Policy", "default-src 'self'", "Define políticas de carga de recursos."),
             ("Referrer-Policy", "no-referrer", "Controla la información enviada en el encabezado Referer.")
@@ -93,10 +110,8 @@ def init_db():
                 ("XSS", "\"><svg/onload=alert(1)>", "XSS SVG con onload"),
                 ("XSS", "<img src=x onerror=alert(1)>", "XSS por imagen maliciosa"),
                 ("XSS", "<body onload=alert('XSS')>", "XSS usando body onload"),
-                ("SQLi", "' OR '1'='1", "Bypass autenticación básica"),
-                ("SQLi", "' OR 1=1--", "Consulta booleana verdadera"),
-                ("SQLi", "'; DROP TABLE users;--", "Intento de eliminación de tabla"),
-                ("SQLi", "\" OR \"\" = \"", "Variación con comillas dobles")
+                ("SQLi", "'", "Comilla simple sin cerrar"),
+                ("SQLi", '"', "Comilla doble sin cerrar")
             ]
         )
 
@@ -117,6 +132,8 @@ def init_db():
         ])
 
 
+
+    migrar_datos(cursor)
 
     # Hace commit para guardar los cambios y cierra la conexión
     conn.commit()

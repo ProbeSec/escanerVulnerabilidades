@@ -367,6 +367,19 @@ def simular_ataque():
     area_resultados = ttk.Text(ventana_secundaria, height=20)
     area_resultados.pack(padx=10, pady=10, fill="both", expand=True)
 
+    # Pide permiso antes de enviar nada; la respuesta por defecto es "No"
+    def confirmar_envio(plan):
+        avisos = "".join(f"\n- {a}" for a in plan["avisos"])
+        return messagebox.askyesno(
+            "Confirmar simulación",
+            f"Host: {plan['host']}\n"
+            f"Formularios: {len(plan['formularios'])}\n"
+            f"Peticiones: {plan['peticiones']} (sin contar redirecciones)\n"
+            f"{avisos}\n\n"
+            "Estos envíos pueden crear o modificar datos en el objetivo.\n\n"
+            "¿Confirmas que tienes autorización para probarlo y quieres continuar?",
+            icon="warning", default="no", parent=ventana_secundaria)
+
     # Método que ejecuta la simulación
     def ejecutar_simulacion():
         url = entrada_url.get()
@@ -382,7 +395,7 @@ def simular_ataque():
             buffer = io.StringIO()
             sys.stdout = buffer
             tipo = tipo_var.get()
-            ejecutar_ataques(url, tipo)
+            ejecutar_ataques(url, tipo, confirmar=confirmar_envio)
             sys.stdout = sys.__stdout__
             resultado = buffer.getvalue()
             area_resultados.insert("end", resultado)
